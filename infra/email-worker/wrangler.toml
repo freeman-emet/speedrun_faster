@@ -1,0 +1,14 @@
+name = "speedrun-email-worker"
+main = "src/index.ts"
+compatibility_date = "2024-09-01"
+
+[vars]
+ALLOWED_DOMAIN = "speedrun.email"
+
+[[r2_buckets]]
+binding = "EMAIL_STORE"
+bucket_name = "speedrun-emails"
+
+[[kv_namespaces]]
+binding = "EMAIL_INDEX"
+id = "4ad688d33ff84898be29cec7e141127a"
