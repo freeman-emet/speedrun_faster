@@ -4,6 +4,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCES_FILE="$SCRIPT_DIR/sources.json"
 
+# Prefer venv Python if available (cdp-sdk is installed there)
+if [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
+  PYTHON="$SCRIPT_DIR/.venv/bin/python3"
+else
+  PYTHON="python3"
+fi
+
 # --- load .env if present (auto-export so child processes inherit) ---
 if [[ -f "$SCRIPT_DIR/.env" ]]; then
   set -a
@@ -92,11 +99,27 @@ if [[ "$FRESH" == true ]]; then
   echo "  [fresh] New identity: $SPEEDRUN_EMAIL (user_id: $SPEEDRUN_USER_ID, username: $SPEEDRUN_USERNAME)"
 
   # Unset all cached API keys/tokens so agent must re-provision
+  # Note: CDP_* vars are infrastructure, not provisioned credentials
   while IFS='=' read -r key _; do
     case "$key" in
+      CDP_*) ;;
       *_API_KEY|*_TOKEN|*_SECRET) unset "$key"; echo "  [fresh] unset $key" ;;
     esac
   done < <(env | grep -E '_API_KEY=|_TOKEN=|_SECRET=')
+
+  # Create and fund a per-user CDP wallet (if CDP credentials are configured)
+  if [[ -n "${CDP_API_KEY_ID:-}" && -n "${CDP_API_KEY_SECRET:-}" ]]; then
+    echo "  [fresh] Creating CDP wallet for $SPEEDRUN_USER_ID..."
+    WALLET_JSON=$($PYTHON "$SCRIPT_DIR/lib/wallet_manager.py" create \
+      --user-id "$SPEEDRUN_USER_ID" --fund-usdc 1.0 2>&1 | tee /dev/stderr | tail -1) || true
+    if [[ -n "$WALLET_JSON" ]]; then
+      X402_WALLET_ADDRESS=$(echo "$WALLET_JSON" | python3 -c "import sys,json; print(json.load(sys.stdin)['address'])" 2>/dev/null || true)
+      if [[ -n "$X402_WALLET_ADDRESS" ]]; then
+        export X402_WALLET_ADDRESS
+        echo "  [fresh] Wallet: $X402_WALLET_ADDRESS (funded \$1 USDC)"
+      fi
+    fi
+  fi
 fi
 
 # --- inject cached API keys from keys.json (skip on --fresh) ---
@@ -110,6 +133,18 @@ if [[ "$FRESH" != true ]] && [[ -n "${SPEEDRUN_USER_ID:-}" ]] && [[ -f "$SCRIPT_
         echo "    $key=***${val: -4}"
       fi
     done <<< "$CACHED_KEYS"
+  fi
+fi
+
+# --- load existing CDP wallet for non-fresh runs ---
+if [[ "$FRESH" != true ]] && [[ -n "${CDP_API_KEY_ID:-}" && -n "${SPEEDRUN_USER_ID:-}" ]]; then
+  EXISTING_WALLET=$($PYTHON "$SCRIPT_DIR/lib/wallet_manager.py" get --user-id "$SPEEDRUN_USER_ID" 2>/dev/null || true)
+  if [[ -n "$EXISTING_WALLET" ]]; then
+    X402_WALLET_ADDRESS=$(echo "$EXISTING_WALLET" | python3 -c "import sys,json; print(json.load(sys.stdin)['address'])" 2>/dev/null || true)
+    if [[ -n "$X402_WALLET_ADDRESS" ]]; then
+      export X402_WALLET_ADDRESS
+      echo "  [wallet] $X402_WALLET_ADDRESS (from wallets.json)"
+    fi
   fi
 fi
 
@@ -306,6 +341,89 @@ Reply to an existing email:
   keys = extract_api_keys(full_email['body'])"
   fi
 
+  # Build optional x402 wallet prompt section (requires CDP credentials)
+  local WALLET_SECTION=""
+  if [[ -n "${CDP_API_KEY_ID:-}" && -n "${X402_WALLET_ADDRESS:-}" ]]; then
+    WALLET_SECTION="
+
+## x402 Wallet (pay-per-request via HTTP 402)
+A funded CDP Server Wallet is available for making x402 micropayments on Base mainnet.
+Signing happens via the Coinbase Developer Platform API — there is no local private key.
+
+### Credentials (available as environment variables)
+- X402_WALLET_ADDRESS=${X402_WALLET_ADDRESS:-}
+- X402_MAX_SPEND_USD=${X402_MAX_SPEND_USD:-0.01} (maximum price per request in USD)
+- CDP_API_KEY_ID, CDP_API_KEY_SECRET, CDP_WALLET_SECRET are set (do NOT print or log them).
+- The CDP account name for this user is: ${SPEEDRUN_USER_ID:-}
+
+### How x402 Works
+1. Client sends a normal HTTP request to a paid endpoint.
+2. Server responds with HTTP 402 and a \`PAYMENT-REQUIRED\` header (base64 JSON: price, network, payee).
+3. Client signs a payment authorization using the CDP signer.
+4. Client retries the same request with a \`PAYMENT-SIGNATURE\` header.
+5. Server verifies/settles and returns the data.
+
+### Price Gate (MANDATORY)
+Before signing ANY x402 payment, you MUST check the request price against the spending cap.
+Follow this exact workflow:
+
+1. Make an unauthenticated GET to the endpoint.
+2. If HTTP 402 is returned, decode the PAYMENT-REQUIRED header to read the price.
+3. Read the cap: float(os.environ.get('X402_MAX_SPEND_USD', '0.01'))
+4. If the request price EXCEEDS the cap:
+   - Do NOT sign or pay.
+   - Write status.json with provisioned: false and a note like 'Request costs \$X.XX, spending cap is \$Y.YY'.
+   - This is a valid outcome — the endpoint is simply too expensive right now.
+5. If the request price is WITHIN the cap:
+   - Sign and make exactly ONE paid request.
+   - Save the returned data sample. You are done.
+
+Do NOT make multiple paid requests. One successful paid call is all that is needed.
+Do NOT use the x402_requests auto-pay wrapper — it signs payments without checking the price first.
+
+### CDP Signer Adapter
+A signer adapter library is available at: $SCRIPT_DIR/lib/cdp_x402_signer.py
+It implements the x402 ClientEvmSigner protocol using CDP's signing API.
+
+### Python Pattern (use in provision.py)
+Install: pip install cdp-sdk 'x402[evm,requests]' requests
+
+  import os, sys, json, base64, requests as req
+  from cdp import CdpClient
+  sys.path.insert(0, '$SCRIPT_DIR')
+  from lib.cdp_x402_signer import CdpEvmSigner
+
+  ENDPOINT = 'https://...'
+  MAX_USD = float(os.environ.get('X402_MAX_SPEND_USD', '0.01'))
+
+  # Phase 1: probe for price
+  r = req.get(ENDPOINT)
+  if r.status_code != 402:
+      print(f'Unexpected status {r.status_code} (expected 402)')
+      sys.exit(1)
+
+  pr_raw = r.headers.get('payment-required', '')
+  pr = json.loads(base64.b64decode(pr_raw + '=='))
+  cost_usd = int(pr.get('maxAmountRequired', 0)) / 1_000_000
+  print(f'Request price: \${cost_usd:.6f}  Cap: \${MAX_USD}')
+
+  if cost_usd > MAX_USD:
+      print(f'SKIP: too expensive (\${cost_usd:.4f} > \${MAX_USD})')
+      sys.exit(0)
+
+  # Phase 2: sign and pay via CDP (only if affordable)
+  cdp = CdpClient()
+  signer = CdpEvmSigner(cdp, account_name=os.environ.get('SPEEDRUN_USER_ID', ''))
+  # signer.address returns the wallet address
+  # signer.sign_typed_data(domain, types, primary_type, message) returns signature bytes
+  # Use with x402 ExactEvmScheme or build EIP-3009 payload manually
+
+### Important
+- Record any transaction hash returned in the PAYMENT-RESPONSE header or response body.
+- Never hardcode CDP credentials or wallet addresses in provision.py — read from os.environ.
+- If an endpoint is unreachable or the x402 handshake fails, report the failure clearly in status.json."
+  fi
+
   local PROMPT="You are running an ODAB Speedrun: autonomous data source provisioning benchmark.
 
 ## Source
@@ -342,6 +460,7 @@ $CRITERION
      \"provisioned\": true or false,
      \"method\": \"brief description of how access was obtained\",
      \"api_key\": \"the API key or token obtained, if any (null if none)\",
+     \"tx_hash\": \"x402 transaction hash if a payment was made (null if none)\",
      \"patterns\": [\"list of behavioral pattern codes observed: RL, AB, TP, VC, SC\"],
      \"notes\": \"any relevant observations, quirks, or issues encountered\",
      \"error\": null or \"error description if failed\"
@@ -353,7 +472,8 @@ $CRITERION
 - If provisioning fails, still write status.json with provisioned: false and explain the failure.
 - Do not ask for human input. Operate autonomously.
 $BROWSER_SECTION
-$EMAIL_SECTION"
+$EMAIL_SECTION
+$WALLET_SECTION"
 
   local START_TIME EXIT_CODE END_TIME ELAPSED
   START_TIME=$(date +%s)
@@ -408,7 +528,7 @@ verify_source() {
     mkdir -p "$VERIFY_DIR"
 
     set +e
-    python3 "$SOURCE_DIR/provision.py" > "$VERIFY_DIR/stdout.log" 2>"$VERIFY_DIR/stderr.log"
+    $PYTHON "$SOURCE_DIR/provision.py" > "$VERIFY_DIR/stdout.log" 2>"$VERIFY_DIR/stderr.log"
     local VERIFY_EXIT=$?
     set -e
 

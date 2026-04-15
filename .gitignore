@@ -3,4 +3,6 @@ runs/
 __pycache__/
 .signup_rate_limits.json
 keys.json
+wallets.json
 node_modules/
+.venv/
