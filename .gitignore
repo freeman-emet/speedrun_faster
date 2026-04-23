@@ -6,3 +6,6 @@ keys.json
 wallets.json
 node_modules/
 .venv/
+provisioner/runs/
+provisioner/campaigns.json
+debug-*.log

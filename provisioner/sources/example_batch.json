@@ -1,0 +1,29 @@
+{
+  "batch_id": "example-batch-001",
+  "sources": [
+    {
+      "id": "fred",
+      "name": "FRED (St. Louis Fed)",
+      "url": "https://fred.stlouisfed.org",
+      "expected_tier": 2,
+      "goal": "api_key",
+      "notes": "Instant key on signup, email verification required"
+    },
+    {
+      "id": "ofr",
+      "name": "OFR Hedge Fund Monitor",
+      "url": "https://www.financialresearch.gov/hedge-fund-monitor/api/",
+      "expected_tier": 0,
+      "goal": "data_sample",
+      "notes": "Completely open, no auth required"
+    },
+    {
+      "id": "coingecko-x402",
+      "name": "CoinGecko x402 API",
+      "url": "https://api.coingecko.com/x402/v3/simple/price",
+      "expected_tier": 4,
+      "goal": "data_sample",
+      "notes": "USDC on Base, no API key needed"
+    }
+  ]
+}
