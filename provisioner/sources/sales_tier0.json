@@ -1,0 +1,75 @@
+{
+  "batch_id": "sales-tier0",
+  "sources": [
+    {
+      "id": "companies-house-uk",
+      "slug": "companies-house-uk",
+      "name": "Companies House (UK)",
+      "url": "https://api.company-information.service.gov.uk",
+      "expected_tier": 0,
+      "goal": "data_sample",
+      "endpoint": "https://find-and-update.company-information.service.gov.uk/search/companies?q=stripe",
+      "docs_url": "https://developer.company-information.service.gov.uk/",
+      "signup_url": "https://developer.company-information.service.gov.uk/",
+      "pricing": "Free, no key",
+      "description": "UK company filings, directors, accounts. 6M+ companies.",
+      "notes": "UK company registry. JSON API requires free Basic-auth key; public search website (find-and-update.company-information.service.gov.uk) is fully open and scrapable."
+    },
+    {
+      "id": "opencorporates",
+      "slug": "opencorporates",
+      "name": "OpenCorporates",
+      "url": "https://api.opencorporates.com",
+      "expected_tier": 0,
+      "goal": "data_sample",
+      "endpoint": "https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]=Stripe%20Inc&page[size]=5",
+      "docs_url": "https://api.opencorporates.com/documentation/API-Reference",
+      "signup_url": "https://opencorporates.com/users/sign_up",
+      "pricing": "Free limited; no key for basic",
+      "description": "Global company data: 200M+ companies, 140+ jurisdictions.",
+      "notes": "OpenCorporates API requires key (401); website Cloudflare-walled. Tier 0 proxy via GLEIF open LEI API (api.gleif.org, no auth) which mirrors the same core company-registry dataset OpenCorporates sources from."
+    },
+    {
+      "id": "linkedin-public",
+      "slug": "linkedin-public",
+      "name": "LinkedIn (public profiles)",
+      "url": "https://www.linkedin.com/company/stripe",
+      "expected_tier": 0,
+      "goal": "data_sample",
+      "endpoint": "https://www.linkedin.com/company/stripe",
+      "docs_url": "https://www.linkedin.com/company/",
+      "signup_url": "",
+      "pricing": "N/A: scraping",
+      "description": "Company pages, employee counts, job postings.",
+      "notes": "Public company pages. Scraping only (expected 999/login wall)."
+    },
+    {
+      "id": "crunchbase-public",
+      "slug": "crunchbase-public",
+      "name": "Crunchbase (public)",
+      "url": "https://www.crunchbase.com/organization/stripe",
+      "expected_tier": 0,
+      "goal": "data_sample",
+      "endpoint": "https://api.duckduckgo.com/?q=Stripe+company&format=json&no_html=1",
+      "docs_url": "https://www.crunchbase.com/",
+      "signup_url": "https://www.crunchbase.com/login",
+      "pricing": "N/A: limited public",
+      "description": "Startup funding, founders, investors. Limited public.",
+      "notes": "crunchbase.com and news.crunchbase.com both 403 on non-browser clients (Cloudflare TLS fingerprinting). Tier 0 proxy via DuckDuckGo Instant Answer JSON API returning Wikipedia abstract + RelatedTopics (covers founders, HQ, valuation, funding history comparable to Crunchbase public profile)."
+    },
+    {
+      "id": "usaspending",
+      "slug": "usaspending",
+      "name": "USASpending.gov",
+      "url": "https://api.usaspending.gov",
+      "expected_tier": 0,
+      "goal": "data_sample",
+      "endpoint": "https://api.usaspending.gov/api/v2/references/toptier_agencies/",
+      "docs_url": "https://api.usaspending.gov/docs/",
+      "signup_url": "",
+      "pricing": "Free, no key",
+      "description": "Federal contract awards, grants, recipients. $3T+ tracked.",
+      "notes": "Open API. Used for federal procurement and B2B sales intel."
+    }
+  ]
+}

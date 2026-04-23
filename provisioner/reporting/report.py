@@ -14,13 +14,16 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 from provisioner.logging.events import EventEmitter
 from provisioner.logging.schema import Outcome, OutcomeStatus, SessionEvent
-from provisioner.reporting.diagram import events_to_mermaid
+from provisioner.reporting.diagram import events_to_mermaid, events_to_universal_mermaid
 
 HTML_TEMPLATE = """\
 <!DOCTYPE html>
@@ -82,6 +85,11 @@ HTML_TEMPLATE = """\
   .status-failed {{ color: #d9534f; font-weight: 600; }}
   .status-blocked {{ color: var(--blocker); font-weight: 600; }}
   .status-active {{ color: var(--intervention); font-weight: 600; }}
+  .status-completed {{ color: #5cb85c; font-weight: 600; }}
+  .status-partial {{ color: var(--intervention); font-weight: 600; }}
+  .status-error {{ color: #d9534f; font-weight: 600; }}
+  .q-answer {{ white-space: pre-wrap; font-family: 'Consolas', 'Monaco', monospace; font-size: 0.85rem; color: #cfd3dc; background: rgba(0,0,0,0.25); padding: 0.5rem 0.75rem; border-radius: 4px; margin-top: 0.3rem; }}
+  .q-notes {{ color: var(--text-muted); font-size: 0.85rem; margin-top: 0.3rem; }}
   .evidence-link {{ color: #6ea8fe; text-decoration: none; }}
   .evidence-link:hover {{ text-decoration: underline; }}
 </style>
@@ -112,6 +120,8 @@ HTML_TEMPLATE = """\
 {scorecard_rows}
   </tbody>
 </table>
+
+{verification_block}
 
 <h2>III. Summary</h2>
 <p>{summary_text}</p>
@@ -153,6 +163,67 @@ def _status_class(status: OutcomeStatus) -> str:
     }.get(status, "")
 
 
+def _verification_block(run_dir: Path) -> str:
+    """Render a Verification Q&A table if verification.jsonl exists."""
+    from provisioner.verify.harness import load_records
+    records = load_records(run_dir)
+    if not records:
+        return ""
+
+    def _esc(s: str) -> str:
+        return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    rows = []
+    for r in records:
+        cls = {
+            "completed": "status-completed",
+            "partial": "status-partial",
+            "failed": "status-failed",
+            "error": "status-error",
+        }.get(r.status, "")
+        evidence_cell = (
+            f'<a class="evidence-link" href="{_esc(r.evidence_url)}">link</a>'
+            if r.evidence_url else "-"
+        )
+        answer_html = f'<div class="q-answer">{_esc(r.answer)}</div>' if r.answer else ""
+        notes_html = f'<div class="q-notes">{_esc(r.notes)}</div>' if r.notes else ""
+        error_html = f'<div class="q-notes" style="color:#d9534f">error: {_esc(r.error)}</div>' if r.error else ""
+        rows.append(
+            "    <tr>"
+            f"<td>{_esc(r.question_id)}</td>"
+            f"<td>{_esc(r.source_id)}</td>"
+            f"<td class=\"{cls}\">{r.status.upper()}</td>"
+            f"<td>{r.duration_s:.2f}s</td>"
+            f"<td>{_esc(r.question)}{answer_html}{notes_html}{error_html}</td>"
+            f"<td>{evidence_cell}</td>"
+            "</tr>"
+        )
+
+    total = len(records)
+    completed = sum(1 for r in records if r.status == "completed")
+    partial = sum(1 for r in records if r.status == "partial")
+    failed = sum(1 for r in records if r.status in ("failed", "error"))
+    total_s = sum(r.duration_s for r in records)
+    header_summary = (
+        f'<p class="meta"><span><strong>Questions:</strong> {total}</span>'
+        f'<span><strong>Completed:</strong> {completed}</span>'
+        f'<span><strong>Partial:</strong> {partial}</span>'
+        f'<span><strong>Failed:</strong> {failed}</span>'
+        f'<span><strong>Total time:</strong> {total_s:.2f}s</span></p>'
+    )
+
+    return (
+        "\n<h2>II.b Verification Q&amp;A</h2>\n"
+        + header_summary
+        + "\n<table>\n  <thead><tr>"
+        "<th>ID</th><th>Source</th><th>Status</th><th>Duration</th>"
+        "<th>Question / Answer</th><th>Evidence</th>"
+        "</tr></thead>\n  <tbody>\n"
+        + "\n".join(rows)
+        + "\n  </tbody>\n</table>\n"
+    )
+
+
 def generate_report(run_dir: Path) -> str:
     """Generate an HTML executive report from a run directory."""
     meta_path = run_dir / "meta.json"
@@ -179,7 +250,7 @@ def generate_report(run_dir: Path) -> str:
                 raw = json.loads(status_file.read_text(encoding="utf-8"))
                 outcomes[child.name] = Outcome.model_validate(raw)
 
-    mermaid = events_to_mermaid(all_events) if all_events else "flowchart TD\n    EMPTY[No events]"
+    mermaid = events_to_universal_mermaid(all_events, title=batch_id or run_id) if all_events else "flowchart TD\n    EMPTY[No events]"
 
     # Scorecard rows
     scorecard_lines = []
@@ -243,27 +314,94 @@ def generate_report(run_dir: Path) -> str:
         source_count=total,
         mermaid_diagram=mermaid,
         scorecard_rows="\n".join(scorecard_lines),
+        verification_block=_verification_block(run_dir),
         summary_text=summary_text,
         artifact_rows="\n".join(artifact_lines),
     )
     return html
 
 
-def generate_and_save(run_dir: Path) -> Path:
-    """Generate report and save as diagram.html in the run directory."""
+def _find_chromium() -> str | None:
+    """Locate a Chromium-family binary for headless PDF rendering."""
+    for exe in ("msedge", "chrome", "google-chrome", "chromium"):
+        path = shutil.which(exe)
+        if path:
+            return path
+    candidates = [
+        os.environ.get("ProgramFiles(x86)", "") + r"\Microsoft\Edge\Application\msedge.exe",
+        os.environ.get("ProgramFiles", "") + r"\Microsoft\Edge\Application\msedge.exe",
+        os.environ.get("ProgramFiles", "") + r"\Google\Chrome\Application\chrome.exe",
+        os.environ.get("ProgramFiles(x86)", "") + r"\Google\Chrome\Application\chrome.exe",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    ]
+    for c in candidates:
+        if c and Path(c).exists():
+            return c
+    return None
+
+
+def render_pdf(html_path: Path, pdf_path: Path | None = None) -> Path | None:
+    """Render an HTML file to PDF via headless Chromium. Returns the PDF path or None if no browser found/wrote."""
+    import time as _t
+    browser = _find_chromium()
+    if not browser:
+        return None
+    pdf_path = pdf_path or html_path.with_suffix(".pdf")
+    # Delete stale copy so we can detect whether a new write succeeded
+    try:
+        if pdf_path.exists():
+            pdf_path.unlink()
+    except PermissionError:
+        # File is locked (e.g. open in IDE preview); pick a fallback name
+        pdf_path = pdf_path.with_name(pdf_path.stem + f"-{int(_t.time())}.pdf")
+    uri = "file:///" + str(html_path.resolve()).replace("\\", "/")
+    # Absolute path is required; convert and ensure forward/backslash consistency for Edge on Windows
+    pdf_abs = str(pdf_path.resolve())
+    proc = subprocess.run(
+        [
+            browser, "--headless=new", "--disable-gpu", "--no-sandbox",
+            f"--print-to-pdf={pdf_abs}", "--print-to-pdf-no-header",
+            "--virtual-time-budget=6000", "--run-all-compositor-stages-before-draw",
+            uri,
+        ],
+        capture_output=True, timeout=60, text=True,
+    )
+    # Poll for up to 10s: Edge occasionally flushes after the parent process exits
+    for _ in range(50):
+        if pdf_path.exists() and pdf_path.stat().st_size > 0:
+            return pdf_path
+        _t.sleep(0.2)
+    if os.environ.get("SPEEDRUN_PDF_DEBUG"):
+        print(f"[render_pdf] rc={proc.returncode}")
+        if proc.stderr:
+            print(proc.stderr[-800:])
+    return pdf_path if pdf_path.exists() else None
+
+
+def generate_and_save(run_dir: Path, *, pdf: bool = False) -> Path:
+    """Generate report and save as diagram.html in the run directory. If pdf=True, also emit report.pdf."""
     html = generate_report(run_dir)
     out = run_dir / "diagram.html"
     out.write_text(html, encoding="utf-8")
+    if pdf:
+        render_pdf(out, run_dir / "report.pdf")
     return out
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage: python -m provisioner.reporting.report <run_dir>", file=sys.stderr)
+    args = sys.argv[1:]
+    pdf_flag = "--pdf" in args
+    args = [a for a in args if a != "--pdf"]
+    if not args:
+        print("Usage: python -m provisioner.reporting.report [--pdf] <run_dir>", file=sys.stderr)
         sys.exit(1)
-    rd = Path(sys.argv[1])
+    rd = Path(args[0])
     if not rd.is_dir():
         print(f"Not a directory: {rd}", file=sys.stderr)
         sys.exit(1)
-    out = generate_and_save(rd)
+    out = generate_and_save(rd, pdf=pdf_flag)
     print(f"Report written to {out}")
+    if pdf_flag:
+        pdf_out = rd / "report.pdf"
+        print(f"PDF written to {pdf_out}" if pdf_out.exists() else "PDF generation skipped (no Chromium binary found)")

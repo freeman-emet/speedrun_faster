@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import defaultdict
@@ -240,8 +241,11 @@ def run_batch(
     # Generate HTML report with Mermaid diagram
     try:
         from provisioner.reporting.report import generate_and_save
-        report_path = generate_and_save(run_dir)
+        want_pdf = os.environ.get("SPEEDRUN_PDF", "").lower() in ("1", "true", "yes")
+        report_path = generate_and_save(run_dir, pdf=want_pdf)
         print(f"Report: {report_path}")
+        if want_pdf and (run_dir / "report.pdf").exists():
+            print(f"PDF:    {run_dir / 'report.pdf'}")
     except Exception as e:
         print(f"Report generation failed: {e}")
 

@@ -214,6 +214,216 @@ def events_to_mermaid_from_file(path: Path) -> str:
     return events_to_mermaid(events)
 
 
+# ---------------------------------------------------------------------------
+# Universal (multi-source parallel) renderer
+# ---------------------------------------------------------------------------
+
+def _terminal_event(evs: list[SessionEvent]) -> SessionEvent | None:
+    """Return the terminal outcome event for a source (success/failure/blocker)."""
+    for ev in reversed(evs):
+        if ev.node_type in (NodeType.SUCCESS, NodeType.FAILURE, NodeType.BLOCKER):
+            return ev
+    return evs[-1] if evs else None
+
+
+def _terminal_summary(ev: SessionEvent) -> tuple[str, str]:
+    """Return (short_label, class) for a source's terminal node."""
+    label = _safe_label(ev.label)
+    if ev.node_type == NodeType.SUCCESS:
+        return (f"LIVE<br/>{label}", "success")
+    if ev.node_type == NodeType.FAILURE:
+        return (f"FAILED<br/>{label}", "failure")
+    if ev.node_type == NodeType.BLOCKER:
+        return (f"BLOCKED<br/>{label}", "blocker")
+    return (label, "step")
+
+
+def _fmt_duration(seconds: float) -> str:
+    """Format a duration in seconds as a short string."""
+    if seconds < 1:
+        return f"{int(seconds * 1000)}ms"
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    mins, secs = divmod(seconds, 60)
+    return f"{int(mins)}m{int(secs):02d}s"
+
+
+def _fmt_clock(ts) -> str:
+    """Format a timestamp as HH:MM:SS.mmm in the timestamp's own tz."""
+    return ts.strftime("%H:%M:%S.") + f"{ts.microsecond // 1000:03d}"
+
+
+def events_to_universal_mermaid(
+    events: list[SessionEvent],
+    *,
+    title: str = "Parallel Provisioning Paths",
+    scope: str | None = None,
+) -> str:
+    """Render a single diagram with one swim-lane per source.
+
+    Layout: SESSION START -> Phase 1 summary -> Phase 2 subgraph (LR direction,
+    one TB column per source) -> Final State scorecard. Each column label shows
+    its wall-clock duration; Final State shows overall batch timing.
+    """
+    if not events:
+        return "flowchart TD\n    EMPTY[No events recorded]"
+
+    per_source: dict[str, list[SessionEvent]] = defaultdict(list)
+    for ev in events:
+        if ev.source_id and ev.source_id != "batch":
+            per_source[ev.source_id].append(ev)
+
+    source_ids = sorted(per_source.keys())
+    if not source_ids:
+        return events_to_mermaid(events)
+
+    # Per-source timings
+    source_timings: dict[str, tuple[object, object, float]] = {}
+    for sid in source_ids:
+        evs = per_source[sid]
+        timestamps = [ev.timestamp for ev in evs if ev.timestamp]
+        if timestamps:
+            t_start = min(timestamps)
+            t_end = max(timestamps)
+            source_timings[sid] = (t_start, t_end, (t_end - t_start).total_seconds())
+
+    # Batch-wide timings
+    all_ts = [ev.timestamp for ev in events if ev.timestamp]
+    batch_start = min(all_ts) if all_ts else None
+    batch_end = max(all_ts) if all_ts else None
+    batch_total_s = (batch_end - batch_start).total_seconds() if batch_start and batch_end else 0
+
+    lines = ["flowchart TD", "", LEGEND, ""]
+
+    lines.append('    START["SESSION START"]:::step')
+    p1_label = f"Phase 1: Source Identification<br/>{len(source_ids)} sources classified"
+    lines.append(f'    P1["{p1_label}"]:::step')
+
+    p2_header_label = "Phase 2: Parallel Path Discovery"
+    if batch_start and batch_end:
+        p2_header_label += f"<br/>started {_fmt_clock(batch_start)}"
+    lines.append(f'    P2H["{p2_header_label}"]:::step')
+    lines.append("    START --> P1 --> P2H")
+    lines.append("")
+
+    lines.append('    subgraph P2["Phase 2: Parallel Execution"]')
+    lines.append("        direction LR")
+
+    terminals: list[tuple[str, str, str]] = []
+
+    for sid in source_ids:
+        col_id = f"col_{_safe_id(sid)}"
+        evs = per_source[sid]
+        chain_evs = [ev for ev in evs if "SESSION START" not in ev.label]
+        if not chain_evs:
+            continue
+
+        # Column title with duration
+        if sid in source_timings:
+            t_start, t_end, dur = source_timings[sid]
+            col_title = f"{sid} ({_fmt_duration(dur)})"
+        else:
+            col_title = sid
+
+        lines.append(f'        subgraph {col_id}["{_safe_label(col_title)}"]')
+        lines.append("            direction TB")
+
+        # Timing header node inside the column
+        if sid in source_timings:
+            t_start, t_end, dur = source_timings[sid]
+            timing_nid = f"{_safe_id(sid)}__timing"
+            timing_label = (
+                f"start {_fmt_clock(t_start)}<br/>"
+                f"finish {_fmt_clock(t_end)}<br/>"
+                f"total {_fmt_duration(dur)}"
+            )
+            lines.append(f'            {timing_nid}["{timing_label}"]:::step')
+        else:
+            timing_nid = None
+
+        node_ids_in_col: list[str] = []
+        prev_ts = None
+        for ev in chain_evs:
+            nid = f"{_safe_id(sid)}__{_safe_id(ev.node_id)}"
+            cls = NODE_TYPE_TO_CLASS.get(ev.node_type, "step")
+            # Append delta-from-start to each step label
+            label = _safe_label(ev.label)
+            if ev.timestamp and sid in source_timings:
+                t_start = source_timings[sid][0]
+                delta = (ev.timestamp - t_start).total_seconds()
+                label = f"{label}<br/><i>+{_fmt_duration(delta)}</i>"
+            lines.append(f'            {nid}["{label}"]:::{cls}')
+            node_ids_in_col.append(nid)
+
+        # Linear chain within the column
+        chain_head = [timing_nid] if timing_nid else []
+        chain = chain_head + node_ids_in_col
+        for a, b in zip(chain, chain[1:]):
+            lines.append(f"            {a} --> {b}")
+
+        lines.append("        end")
+
+        term = _terminal_event(chain_evs)
+        if term:
+            tnid = f"{_safe_id(sid)}__{_safe_id(term.node_id)}"
+            _, tcls = _terminal_summary(term)
+            terminals.append((sid, tnid, tcls))
+
+    lines.append("    end")
+    lines.append("")
+
+    # Link Phase 2 header to each column's entry node (timing node if present, else first event)
+    for sid in source_ids:
+        evs = [ev for ev in per_source[sid] if "SESSION START" not in ev.label]
+        if not evs:
+            continue
+        if sid in source_timings:
+            entry_nid = f"{_safe_id(sid)}__timing"
+        else:
+            entry_nid = f"{_safe_id(sid)}__{_safe_id(evs[0].node_id)}"
+        lines.append(f"    P2H --> {entry_nid}")
+    lines.append("")
+
+    # Final State: aggregate scorecard with batch timing
+    provisioned = sum(1 for _, _, c in terminals if c == "success")
+    failed = sum(1 for _, _, c in terminals if c == "failure")
+    blocked = sum(1 for _, _, c in terminals if c == "blocker")
+    total = len(terminals)
+    final_cls = "success" if provisioned == total else ("failure" if provisioned == 0 else "intervention")
+
+    final_label_parts = [f"{provisioned}/{total} PROVISIONED"]
+    if failed:
+        final_label_parts.append(f"{failed} failed")
+    if blocked:
+        final_label_parts.append(f"{blocked} blocked")
+    if batch_start and batch_end:
+        final_label_parts.append(
+            f"started {_fmt_clock(batch_start)} · finished {_fmt_clock(batch_end)}"
+        )
+        final_label_parts.append(f"total wall-clock {_fmt_duration(batch_total_s)}")
+        # Sum of per-source durations (serial-equivalent) vs wall-clock (parallel speedup)
+        serial_s = sum(d for _, _, d in source_timings.values())
+        if serial_s > 0 and batch_total_s > 0:
+            speedup = serial_s / batch_total_s
+            final_label_parts.append(
+                f"serial-equivalent {_fmt_duration(serial_s)} · {speedup:.1f}x parallel speedup"
+            )
+    final_label = "<br/>".join(final_label_parts)
+
+    lines.append('    subgraph finalState["Final State"]')
+    lines.append("        direction LR")
+    lines.append(f'        FINAL["{final_label}"]:::{final_cls}')
+    lines.append("    end")
+    lines.append("")
+
+    for _, tnid, _ in terminals:
+        lines.append(f"    {tnid} --> FINAL")
+    lines.append("")
+
+    lines.append(CLASS_DEFS)
+    return "\n".join(lines)
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage: python -m provisioner.reporting.diagram <events.jsonl>", file=sys.stderr)

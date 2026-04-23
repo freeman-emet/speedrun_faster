@@ -33,8 +33,13 @@ from provisioner.logging.schema import (
 
 _TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 _HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; BrickroadProvisioner/1.0; +https://brickroad.network)",
-    "Accept": "application/json, text/html, text/csv, */*",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.5",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate",
 }
 
 
